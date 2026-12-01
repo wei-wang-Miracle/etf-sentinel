@@ -342,6 +342,22 @@ def test_recovery_marks_stale_and_respects_active_lock(monkeypatch):
             conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": jobs.LOCK_ID})
 
 
+def test_recovery_makes_interrupted_scheduled_run_retryable():
+    scheduled = run_id()
+    with Session() as db:
+        run = db.get(Run, scheduled)
+        run.trigger = "scheduled"
+        job = db.get(Job, 1)
+        job.last_scheduled_date = now().date()
+        db.commit()
+
+    jobs.recover_interrupted()
+
+    with Session() as db:
+        assert db.get(Run, scheduled).status == "interrupted"
+        assert db.get(Job, 1).last_scheduled_date is None
+
+
 def test_schedule_runs_once_per_local_day(monkeypatch):
     monkeypatch.setenv("CHATBI_TOKEN", "test")
     monkeypatch.setenv("CHATBI_ACCESS_CODE", "test")

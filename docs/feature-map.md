@@ -72,6 +72,7 @@
 | 估值因子盘活与技术因子扩展 | 策略研究 | 已确认待实现 | 复用已采股息率/风险溢价/ROE与000300.SH，新增ADX14/MA250/回撤深度/相对强弱及分组因子弹窗，不开放用户编辑规则 | [设计方案](superpowers/specs/2026-11-27-indicator-factor-and-funddb-expansion-design.md#1-阶段一盘活已入库估值指标与扩展技术因子零新外部依赖) |
 | 全市场恐贪与五维温度采集展示 | 数据基础 | 已实现 | 独立任务6采集 `fear-greed`（含iVIX/广度/期指升贴水等5维子因子），子因子近1年窗口逐日累积不覆盖旧历史；严格早于 ETF 当日的上下文因子和研究页展示已接入 | [数据模块](../api/app/market_sentiment.py)、[设计方案](superpowers/specs/2026-11-27-indicator-factor-and-funddb-expansion-design.md#2-阶段二接入全市场恐贪与五维-regime-子因子fear-greed) |
 | 场内ETF档案自动核验与份额流沉淀 | 数据基础 | 已实现 | 独立任务7与新增预览接口复用 `fundsale/etf` 与 `fund/detail`；仅已配置且启用的 ETF 入库，映射必须由用户显式确认并提供依据。份额流不回填未采集历史，当前仅供观察 | [采集模块](../api/app/etf_flow.py)、[查询路由](../api/app/etf_flow_routes.py)、[设计方案](superpowers/specs/2026-11-27-indicator-factor-and-funddb-expansion-design.md#3-阶段三接入-fundsaleetf-与-funddetail标的自动识别映射校验与日度资金流) |
+| 定时采集停机恢复与历史保留 | 数据基础 | 已实现 | 服务重启后补触发当前到期任务；当日定时任务被进程中断时允许重试。停机期间的具体补齐范围由各源查询能力和采集器水位决定；按日期幂等落库，不清空或删除未返回的本地历史 | [调度恢复](../api/app/jobs.py)、[行情采集说明](daily-data.md#数据处理口径)、[测试](../api/tests/test_jobs.py) |
 
 分析页采用紧凑筛选与图表优先布局，移除底部数据明细表；配置与日志保留。
 

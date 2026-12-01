@@ -22,6 +22,11 @@ _PENDING_BACKFILL_LOCK = threading.Lock()
 _PENDING_BACKFILL_CODES: set[str] = set()
 
 
+def should_retry_interrupted_scheduled_run(run, current_date):
+    """仅当天仍有到期计划时，重置因进程中断而丢失的调度水位。"""
+    return run.trigger == "scheduled" and run.started_at.date() == current_date
+
+
 def queue_free_backfill(code):
     """登记新增 ETF 代码，在最近一次任务 1 运行中补齐上市至今日免费历史行情。"""
     with _PENDING_BACKFILL_LOCK:
@@ -123,10 +128,22 @@ def recover_interrupted(job_id=1):
             return
         try:
             with Session() as db:
-                for run in db.scalars(
-                    select(Run).where(Run.status == "running", Run.job_id == job_id)
-                ):
+                interrupted = list(
+                    db.scalars(
+                        select(Run).where(
+                            Run.status == "running", Run.job_id == job_id
+                        )
+                    )
+                )
+                for run in interrupted:
                     run.status, run.ended_at = "interrupted", now()
+                if any(
+                    should_retry_interrupted_scheduled_run(run, now().date())
+                    for run in interrupted
+                ):
+                    job = db.get(Job, job_id)
+                    if job and job.last_scheduled_date == now().date():
+                        job.last_scheduled_date = now().date() - timedelta(days=1)
                 db.commit()
         finally:
             connection.execute(
