@@ -102,17 +102,90 @@ def test_recent_connections_do_not_block_restart():
 
 
 def test_unknown_listener_is_preserved():
-    """未知服务仍在监听时明确退出，不能停止它。"""
+    """未知服务仍在监听时明确退出，不能停止它，并展示占用进程信息。"""
+    import os
     import socket
 
     with socket.socket() as server:
         server.bind(("127.0.0.1", 0))
         server.listen()
         port = server.getsockname()[1]
-        with pytest.raises(SystemExit, match="已被占用"):
+        with pytest.raises(SystemExit, match=rf"端口 {port} 已被占用") as exc_info:
             launcher.check_ports([port])
+        assert str(os.getpid()) in str(exc_info.value) or "已被占用" in str(
+            exc_info.value
+        )
         with socket.create_connection(("127.0.0.1", port)):
             pass
+
+
+def test_orphaned_registered_children_are_cleaned_only_on_restart(tmp_path):
+    """崩溃后遗留的已登记子进程组在 start 时提示改用 restart，在 restart 时按身份清理。"""
+    import os
+    import signal
+    import time
+
+    state = tmp_path / "run.lock"
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    try:
+        state.write_text(
+            json.dumps(
+                {
+                    "pid": 999999,
+                    "identity": "已退出的旧启动器",
+                    "children": [
+                        {
+                            "pid": child.pid,
+                            "pgid": child.pid,
+                            "identity": launcher._stable_child_identity(child),
+                        },
+                        {
+                            "pid": unrelated.pid,
+                            "pgid": unrelated.pid,
+                            "identity": "过期或复用PID身份",
+                        },
+                    ],
+                }
+            )
+        )
+        with (
+            pytest.raises(SystemExit, match="restart"),
+            launcher.running_instance(state, restart=False),
+        ):
+            pytest.fail("不应在有存活已登记孤儿子进程时直接 start")
+        assert child.poll() is None
+
+        with launcher.running_instance(state, restart=True) as register_children:
+            assert child.wait(timeout=5) != 0
+            assert unrelated.poll() is None
+            sub = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True,
+            )
+            try:
+                register_children([sub])
+                recorded = json.loads(state.read_text())
+                assert recorded["children"][0]["pid"] == sub.pid
+                assert recorded["children"][0]["identity"] == launcher.process_identity(
+                    sub.pid
+                )
+            finally:
+                os.killpg(sub.pid, signal.SIGTERM)
+                sub.wait(timeout=5)
+        time.sleep(0.05)
+        assert unrelated.poll() is None
+    finally:
+        for proc in (child, unrelated):
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
 
 
 def test_process_identity_is_independent_of_terminal_locale(monkeypatch):

@@ -18,6 +18,10 @@ if [[ ! -f .env ]]; then
   echo "已创建 .env；可配置行情源凭据后重新启动以启用采集。"
 fi
 if [[ ! -x api/.venv/bin/python ]]; then python3 -m venv api/.venv; fi
-api/.venv/bin/python -m pip install -e 'api[dev]'
+STAMP_FILE="api/.venv/.editable-installed"
+if [[ ! -f "$STAMP_FILE" || api/pyproject.toml -nt "$STAMP_FILE" ]]; then
+  PIP_DISABLE_PIP_VERSION_CHECK=1 api/.venv/bin/python -m pip install -e 'api[dev]'
+  touch "$STAMP_FILE"
+fi
 if [[ ! -d web/node_modules ]]; then (cd web && npm ci); fi
 exec api/.venv/bin/python "$PROJECT_ROOT/scripts/start_local.py" "$@"
