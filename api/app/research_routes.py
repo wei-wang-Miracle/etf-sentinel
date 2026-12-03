@@ -1,6 +1,6 @@
 """投研对象和横向比较的本地数据查询。"""
 
-from datetime import date
+from datetime import date, timedelta
 
 from fastapi import APIRouter, HTTPException
 from sqlalchemy import func, select
@@ -383,6 +383,500 @@ def comparison(
                 "calendar_version": version,
                 "annualization_factor": 252,
                 "stale_rule": "共同评价日无有效观测则不参与排名；不前向填充，缺失不补零",
+            },
+        }
+
+
+def _scan_recent_signals(
+    candles,
+    source,
+    end_date,
+    valuation_rows,
+    market_rows,
+):
+    """计算单只 ETF 截至评价日的最近机会/风险原子因子标签。
+
+    只截取最近 320 根行情并通过标准化份额口径消除拆算跳变，
+    严格限制外部估值和恐贪不越过 ``end_date``，避免引入未来信息。
+    """
+    from app.algorithm_templates import turning_events, turning_profile
+    from app.research_factor_context import build_external_factor_truth
+    from app.research_factors import FACTORS, factor_truth_rows
+    from app.shared_etf_snapshot import normalize_split_history
+
+    if len(candles) < 66:
+        return [], "insufficient"
+    recent = candles[-320:]
+    raw_rows = [
+        {
+            "trade_date": str(row.date),
+            "open": str(row.open),
+            "high": str(row.high),
+            "low": str(row.low),
+            "close": str(row.close),
+            "adjusted_close": str(row.adjusted_close),
+            "volume": str(row.volume),
+        }
+        for row in recent
+    ]
+    start_str = raw_rows[0]["trade_date"]
+    end_str = str(end_date)
+    actions = source.corporate_actions if source else {"dividends": [], "splits": []}
+    local_actions = {
+        "dividends": [
+            d for d in actions.get("dividends", []) if start_str <= d["ex_date"] <= end_str
+        ],
+        "splits": [
+            s
+            for s in actions.get("splits", [])
+            if start_str <= s["effective_date"] <= end_str
+        ],
+    }
+    try:
+        norm_rows, norm_actions, _ = normalize_split_history(raw_rows, local_actions)
+        dividends = norm_actions["dividends"]
+        turning = turning_events(
+            norm_rows, dividends, turning_profile(recent[0].code)["parameters"]
+        )
+        external_truth, _ = build_external_factor_truth(
+            norm_rows,
+            valuation_rows=valuation_rows,
+            market_rows=market_rows,
+        )
+        truth_rows = factor_truth_rows(
+            norm_rows, turning, dividends, external_truth=external_truth
+        )
+    except (ValueError, KeyError, ZeroDivisionError):
+        return [], "unavailable"
+
+    if not truth_rows:
+        return [], "unavailable"
+
+    # 定义用于全景扫描的高信号代表因子及近期观察窗口（与目录保持同源名称）
+    windows = (
+        ("oversold_recovery", 3, "opportunity"),
+        ("turning_bottom", 5, "opportunity"),
+        ("atr_box_breakout", 3, "opportunity"),
+        ("volatility_contracting", 1, "neutral"),
+        ("valuation_low_percentile", 1, "opportunity"),
+        ("erp_high_percentile", 1, "opportunity"),
+        ("turning_top", 5, "risk"),
+        ("valuation_high_percentile", 1, "risk"),
+    )
+    active = []
+    for factor_id, lookback, tone in windows:
+        tail = truth_rows[-lookback:]
+        hit_days = [row["trade_date"] for row in tail if row.get(factor_id)]
+        if hit_days:
+            meta = FACTORS[factor_id]
+            active.append(
+                {
+                    "id": factor_id,
+                    "name": meta["name"],
+                    "category": meta["category"],
+                    "tone": tone,
+                    "hit_date": hit_days[-1],
+                }
+            )
+    return active, "available"
+
+
+@router.get("/panorama")
+def research_panorama(
+    start: date,
+    end: date,
+    codes: str | None = None,
+    focus_code: str | None = None,
+    valuation_metric: str = "pe",
+):
+    """返回同类比选与全市场机会扫描所需的一屏多维横向对比数据。"""
+    from app.index_valuation import METRICS
+    from app.index_valuation_routes import metric_rows
+    from app.market_sentiment import FACTOR_KEYS
+    from app.models import (
+        EtfCatalogProfile,
+        EtfFlowDaily,
+        InstrumentVerifiedSuspension,
+        MarketFearGreedDaily,
+        MarketRegimeFactorDaily,
+        NationalTeamDaily,
+        ResearchIndex,
+        SentimentCategory,
+        SentimentDaily,
+    )
+    from app.research_compare import adjusted_trend_statistics, compare_observations
+
+    if start > end or valuation_metric not in METRICS:
+        raise HTTPException(422, "对比起止日期或估值指标无效")
+    chosen = [item.strip() for item in codes.split(",") if item.strip()] if codes else None
+    if chosen is not None and len(chosen) > 6:
+        raise HTTPException(422, "图表同台对比最多选择六个对象")
+    try:
+        calendar, version = trading_days(start, end)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    if not calendar:
+        raise HTTPException(422, "所选区间没有交易日")
+    days = [date.fromisoformat(d) for d in calendar]
+
+    with Session() as db:
+        instruments, held, holdings_as_of = _universe(db)
+        profiles = {
+            row.instrument_code: row
+            for row in db.scalars(select(EtfCatalogProfile))
+        }
+        sources = {
+            row.instrument_code: row for row in db.scalars(select(BacktestSource))
+        }
+        index_links = {
+            link.instrument_code: link.index_code
+            for link in db.scalars(select(InstrumentIndexLink))
+        }
+        index_names = {
+            row.index_code: row.index_name for row in db.scalars(select(ResearchIndex))
+        }
+        shared_by_index = {}
+        for inst in instruments:
+            idx_code = index_links.get(inst.code)
+            if idx_code:
+                shared_by_index.setdefault(idx_code, []).append(inst.code)
+
+        # 读取截至 end 的 FundDB 最新份额流截面（含历史 7/30 日净变动）
+        latest_flows = {}
+        for row in db.scalars(
+            select(EtfFlowDaily)
+            .where(EtfFlowDaily.trade_date <= days[-1])
+            .order_by(EtfFlowDaily.instrument_code, EtfFlowDaily.trade_date.desc())
+        ):
+            latest_flows.setdefault(row.instrument_code, row)
+
+        # 读取国家队持仓序列用于最新值及同台序列对比
+        nt_series = {inst.code: [] for inst in instruments}
+        for row in db.scalars(
+            select(NationalTeamDaily)
+            .where(
+                NationalTeamDaily.trade_date >= days[0],
+                NationalTeamDaily.trade_date <= days[-1],
+            )
+            .order_by(NationalTeamDaily.trade_date)
+        ):
+            if row.instrument_code in nt_series:
+                nt_series[row.instrument_code].append(
+                    (row.trade_date, row.estimated_holding_pct)
+                )
+        nt_stats = compare_observations(nt_series, days)
+
+        # 读取核验停牌日与历史日行情（为支持均线与因子预热，读取不早于 end-500 日历日或 start 更早段）
+        suspensions = {}
+        for row in db.scalars(
+            select(InstrumentVerifiedSuspension).where(
+                InstrumentVerifiedSuspension.trade_date <= days[-1]
+            )
+        ):
+            if isinstance(row.sources, list) and len(row.sources) >= 2:
+                suspensions.setdefault(row.instrument_code, []).append(row.trade_date)
+
+        # 按区间与最长 250 日均线预热所需最早边界批量加载行情，避免扫描无关超早历史。
+        candle_floor = min(days[0], days[-1]) - timedelta(days=450)
+        candles_by_code = {inst.code: [] for inst in instruments}
+        for row in db.scalars(
+            select(Candle)
+            .where(Candle.date >= candle_floor, Candle.date <= days[-1])
+            .order_by(Candle.date)
+        ):
+            if row.code in candles_by_code:
+                candles_by_code[row.code].append(row)
+
+        # 关联指数五维估值（按 index_code 缓存并复用行集，避免重复查询）
+        val_cache = {}
+        raw_val_rows = {}
+        for idx_code in set(index_links.values()):
+            per_metric = {}
+            idx_raw = []
+            for key in METRICS:
+                rows_list, ranks = metric_rows(db, idx_code, key)
+                filtered = [
+                    (r.trade_date, r.metric_value, r.value_status, rank)
+                    for r, rank in zip(rows_list, ranks, strict=True)
+                    if r.trade_date <= days[-1]
+                ]
+                for r_day, r_val, r_status, _ in filtered:
+                    idx_raw.append(
+                        {
+                            "trade_date": str(r_day),
+                            "metric_key": key,
+                            "metric_value": str(r_val),
+                            "value_status": r_status,
+                        }
+                    )
+                latest_valid = next(
+                    (item for item in reversed(filtered) if item[2] == "valid"), None
+                )
+                per_metric[key] = {
+                    "latest_value": float(latest_valid[1]) if latest_valid else None,
+                    "latest_rank": float(latest_valid[3])
+                    if latest_valid and latest_valid[3] is not None
+                    else None,
+                    "as_of": str(latest_valid[0]) if latest_valid else None,
+                    "points_by_day": {
+                        r_day: float(r_rank)
+                        for r_day, _, r_status, r_rank in filtered
+                        if r_status == "valid" and r_rank is not None
+                    },
+                }
+            val_cache[idx_code] = per_metric
+            raw_val_rows[idx_code] = idx_raw
+
+        market_fg_rows = list(
+            db.scalars(
+                select(MarketFearGreedDaily)
+                .where(MarketFearGreedDaily.trade_date <= days[-1])
+                .order_by(MarketFearGreedDaily.trade_date)
+            )
+        )
+        market_rows_ctx = [
+            {
+                "trade_date": str(r.trade_date),
+                "fear_greed_score": str(r.fear_greed_score),
+            }
+            for r in market_fg_rows
+        ]
+
+        # 确定默认图表选中集合：优先 explicit chosen；否则按 focus_code 同类；否则当前持仓或全部前6
+        category_by_code = {
+            inst.code: inst.research_category or "未分类" for inst in instruments
+        }
+        focus_cat = category_by_code.get(focus_code) if focus_code else None
+        if chosen is not None:
+            selected_codes = [c for c in chosen if c in category_by_code][:6]
+        elif focus_code and focus_code in category_by_code:
+            peers = [
+                inst.code
+                for inst in instruments
+                if category_by_code[inst.code] == focus_cat and inst.code != focus_code
+            ]
+            selected_codes = [focus_code, *peers][:6]
+        elif held:
+            selected_codes = [inst.code for inst in instruments if inst.code in held][:6]
+        else:
+            selected_codes = [inst.code for inst in instruments[:6]]
+
+        items = []
+        series = []
+        category_counts = {}
+        for inst in instruments:
+            code = inst.code
+            cat = category_by_code[code]
+            category_counts[cat] = category_counts.get(cat, 0) + 1
+            profile = profiles.get(code)
+            flow = latest_flows.get(code)
+            source_row = sources.get(code)
+            idx_code = index_links.get(code)
+            idx_val = val_cache.get(idx_code, {}) if idx_code else {}
+            adj_rows = [
+                (c.date, c.adjusted_close)
+                for c in candles_by_code[code]
+            ]
+            trend = adjusted_trend_statistics(
+                adj_rows, days, verified_suspensions=suspensions.get(code, ())
+            )
+            signals, signal_status = _scan_recent_signals(
+                candles_by_code[code],
+                source_row,
+                days[-1],
+                raw_val_rows.get(idx_code, ()),
+                market_rows_ctx,
+            )
+
+            mgmt_fee = (
+                float(profile.management_fee_pct)
+                if profile and profile.management_fee_pct is not None
+                else None
+            )
+            custody_fee = (
+                float(profile.custody_fee_pct)
+                if profile and profile.custody_fee_pct is not None
+                else None
+            )
+            total_fee = (
+                round(mgmt_fee + custody_fee, 4)
+                if mgmt_fee is not None and custody_fee is not None
+                else None
+            )
+            nt_info = nt_stats.get(code, {})
+            verified_through_end = bool(
+                source_row and source_row.checked_through_date >= days[-1]
+            )
+
+            items.append(
+                {
+                    "code": code,
+                    "name": inst.name,
+                    "research_category": cat,
+                    "held": code in held,
+                    "index_code": idx_code,
+                    "index_name": index_names.get(idx_code) if idx_code else None,
+                    "shared_index_codes": shared_by_index.get(idx_code, [])
+                    if idx_code
+                    else [],
+                    "tracking_index_name": profile.tracking_index_name
+                    if profile
+                    else None,
+                    "management_fee_pct": mgmt_fee,
+                    "custody_fee_pct": custody_fee,
+                    "total_fee_pct": total_fee,
+                    "aum_100m": float(flow.aum_100m)
+                    if flow and flow.aum_100m is not None
+                    else None,
+                    "unit_shares_100m": float(flow.unit_shares_100m)
+                    if flow and flow.unit_shares_100m is not None
+                    else None,
+                    "net_share_flow_7d_100m": float(flow.net_share_flow_7d_100m)
+                    if flow and flow.net_share_flow_7d_100m is not None
+                    else None,
+                    "net_share_flow_30d_100m": float(flow.net_share_flow_30d_100m)
+                    if flow and flow.net_share_flow_30d_100m is not None
+                    else None,
+                    "discount_premium_pct": float(flow.discount_premium_pct)
+                    if flow and flow.discount_premium_pct is not None
+                    else None,
+                    "flow_as_of": str(flow.trade_date) if flow else None,
+                    "national_team_pct": nt_info.get("latest"),
+                    "national_team_as_of": str(nt_info["as_of"])
+                    if nt_info.get("as_of")
+                    else None,
+                    "trend_status": trend["status"],
+                    "return_pct": trend.get("change_pct"),
+                    "max_drawdown_pct": trend.get("max_drawdown"),
+                    "volatility_pct": trend.get("volatility"),
+                    "ma_state": trend.get("ma_state"),
+                    "trend_as_of": str(trend["as_of"]) if trend.get("as_of") else None,
+                    "coverage_pct": trend.get("coverage_pct", 0.0),
+                    "adjusted_basis_verified": verified_through_end,
+                    "pe_percentile": idx_val.get("pe", {}).get("latest_rank"),
+                    "pb_percentile": idx_val.get("pb", {}).get("latest_rank"),
+                    "erp_value": idx_val.get("premium_diff", {}).get("latest_value"),
+                    "dividend_yield_pct": idx_val.get("xilv", {}).get("latest_value"),
+                    "roe_pct": idx_val.get("roe", {}).get("latest_value"),
+                    "valuation_as_of": idx_val.get("pe", {}).get("as_of"),
+                    "signals": signals,
+                    "signal_status": signal_status,
+                }
+            )
+            if code in selected_codes:
+                val_map = idx_val.get(valuation_metric, {}).get("points_by_day", {})
+                series.append(
+                    {
+                        "code": code,
+                        "name": f"{code} · {inst.name}",
+                        "research_category": cat,
+                        "index_code": idx_code,
+                        "trend_points": list(zip(calendar, trend.get("points", []), strict=True))
+                        if trend["status"] == "available"
+                        else [],
+                        "drawdown_points": list(
+                            zip(calendar, trend.get("drawdowns", []), strict=True)
+                        )
+                        if trend["status"] == "available"
+                        else [],
+                        "valuation_points": [
+                            [day_str, val_map.get(day_obj)]
+                            for day_str, day_obj in zip(calendar, days, strict=True)
+                        ],
+                        "national_team_points": [
+                            [day_str, val]
+                            for day_str, val in nt_info.get("points", [])
+                        ],
+                    }
+                )
+
+        # 按 selected_codes 顺序整理曲线图例
+        series_map = {row["code"]: row for row in series}
+        ordered_series = [series_map[c] for c in selected_codes if c in series_map]
+
+        # 全市场及行业恐贪参考快照（严格截至 end）
+        latest_fg = market_fg_rows[-1] if market_fg_rows else None
+        regime_factors = {}
+        for factor_key in FACTOR_KEYS:
+            latest_reg = db.scalar(
+                select(MarketRegimeFactorDaily)
+                .where(
+                    MarketRegimeFactorDaily.factor_key == factor_key,
+                    MarketRegimeFactorDaily.trade_date <= days[-1],
+                )
+                .order_by(MarketRegimeFactorDaily.trade_date.desc())
+                .limit(1)
+            )
+            regime_factors[factor_key] = {
+                "label": latest_reg.factor_name if latest_reg else factor_key,
+                "raw_value": float(latest_reg.raw_value)
+                if latest_reg and latest_reg.raw_value is not None
+                else None,
+                "trade_date": str(latest_reg.trade_date) if latest_reg else None,
+            }
+        industry_sentiment = []
+        for cat_row in db.scalars(
+            select(SentimentCategory).order_by(SentimentCategory.category_key)
+        ):
+            latest_ind = db.scalar(
+                select(SentimentDaily)
+                .where(
+                    SentimentDaily.category_key == cat_row.category_key,
+                    SentimentDaily.trade_date <= days[-1],
+                )
+                .order_by(SentimentDaily.trade_date.desc())
+                .limit(1)
+            )
+            label = (
+                cat_row.snapshot_label
+                if latest_ind
+                and cat_row.snapshot_date == latest_ind.trade_date
+                and cat_row.snapshot_score == latest_ind.fear_greed_score
+                else None
+            )
+            industry_sentiment.append(
+                {
+                    "category_key": cat_row.category_key,
+                    "category_name": cat_row.category_name,
+                    "score": float(latest_ind.fear_greed_score) if latest_ind else None,
+                    "label": label,
+                    "trade_date": str(latest_ind.trade_date) if latest_ind else None,
+                }
+            )
+
+        return {
+            "start": days[0],
+            "end": days[-1],
+            "as_of": days[-1],
+            "holdings_as_of": holdings_as_of,
+            "categories": [
+                {"name": name, "count": count}
+                for name, count in sorted(category_counts.items())
+            ],
+            "universe": {
+                "total": len(instruments),
+                "held_count": len(held),
+                "focus_code": focus_code if focus_code in category_by_code else None,
+                "focus_category": focus_cat,
+            },
+            "selected_codes": selected_codes,
+            "valuation_metric": valuation_metric,
+            "items": items,
+            "series": ordered_series,
+            "market_sentiment": {
+                "fear_greed_score": float(latest_fg.fear_greed_score)
+                if latest_fg
+                else None,
+                "fear_greed_date": str(latest_fg.trade_date) if latest_fg else None,
+                "regime_factors": regime_factors,
+                "industries": industry_sentiment,
+            },
+            "meta": {
+                "trend_basis": "基于本地已校验前复权收盘价（adjusted_close）计算累计强弱与回撤，跨越历史份额折算，仅作研究横向对比，不含实盘佣金滑点。",
+                "valuation_basis": "关联指数截至评价日的本地十日历年因果分位；共享同一指数的 ETF 分位相同，不重复作为独立信息。",
+                "flow_basis": "FundDB 规模、7/30 日份额变动及折溢价率按各自最新数据截止日展示，历史较短仅供观察。",
+                "signal_basis": "原子因子近期命中仅反映客观价量与外部数据状态，不构成买卖建议。",
+                "calendar_version": version,
             },
         }
 

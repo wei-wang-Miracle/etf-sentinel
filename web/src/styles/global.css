@@ -1031,3 +1031,53 @@ select { min-width: 0; }
   .alert { flex-wrap: wrap; overflow-wrap: anywhere; }
   .workspace-footer { flex-wrap: wrap; gap: 4px 16px; padding: 12px; }
 }
+
+/* 横向对比全景筛选、选中芯片与信号标签 */
+.compare-opportunity-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 20px;
+  border-top: 1px solid var(--color-border);
+}
+.compare-selected-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.compare-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 2px 10px;
+  font-size: 12px;
+  border-radius: 4px;
+  background: var(--color-surface-hover);
+  border: 1px solid var(--color-border-strong);
+  color: var(--color-ink);
+}
+.compare-etf-cell {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.compare-etf-cell input[type="checkbox"] {
+  margin-top: 4px;
+  flex-shrink: 0;
+}
+.compare-focus-row {
+  background: color-mix(in srgb, var(--color-primary) 7%, transparent);
+}
+.compare-signal-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.table-scroll td.market-up {
+  color: var(--color-market-up);
+}
+.table-scroll td.market-down {
+  color: var(--color-market-down);
+}
