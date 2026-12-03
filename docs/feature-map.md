@@ -28,7 +28,9 @@
 “已实现”须有实际代码与相关验证依据，尚未验证的链路明确注明。
 
 | 功能 | 主归属 | 状态 | 依赖与边界 | 设计或实现入口 |
+| 宽基标的配置收敛 | 数据基础 | 已实现 | 每类保留本地近30个交易日平均成交量前三，当前持仓强制保留，最终范围外删除全部关联数据并启动历史采集 | [同步脚本](../scripts/sync_broadbase_instruments.py) |
 | --- | --- | --- | --- | --- |
+| ETF 切换按分类分组 | 投研分析 | 已实现 | 我的 ETF 详情使用数据库研究分类分组、组内按代码排序；未知分类不丢弃，半导体与材料设备分开；不改变选中值及 URL 切换规则 | [详情页](../web/src/pages/MyEtfs.tsx)、[回归测试](../web/tests/research.spec.ts) |
 | 研究图表维度与信息层级 | 投研分析 | 已实现 | 四维度横向标签、键盘切换、URL 恢复与按需加载；常规口径收于图后折叠说明，实际错误和缺失保留可见；国家队源不支持的 ETF 解释覆盖限制，不引导无效采集 | [研究对象](../web/src/pages/ResearchObject.tsx)、[使用说明](research-workbench.md#研究对象)、[浏览器回归](../web/tests/research.spec.ts) |
 | 指标计算 | 策略研究 | 已实现（内部） | MA、RSI、ATR、量比等在代码中计算，不建库、不配置、不单独展示版本 | [指标公式](../api/app/indicators.py)、[口径](single-etf-strategies.md) |
 | 模拟买卖点与每日仓位副图 | 策略研究 | 已实现 | 复用所选策略冻结账本，0%至100%收盘仓位中性色柱，与日 K、买卖点、缩放联动；半资金按完整账户计算，缺失不补零，真实标记不改变模拟仓位；其他行情保留成交量 | [仓位设计](superpowers/specs/2026-11-09-strategy-position-chart-design.md)、[比较图](../web/src/components/StrategyComparison.tsx)、[图表验证](../web/tests/position-chart.spec.ts) |
@@ -93,3 +95,5 @@
 `api/config/account.json`，本地和容器共用同一份配置。
 
 三期入口、接口、确认依据及保守拒绝边界见[投研工作台说明](research-workbench.md)。
+
+因子目录读取时忽略已下线策略或不存在因子的历史关联，避免旧关系导致整个目录返回 500；有效关联继续展示。实现见 `api/app/main.py`，回归见 `api/tests/test_factor_catalog.py`。

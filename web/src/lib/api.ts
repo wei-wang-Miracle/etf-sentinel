@@ -1,6 +1,7 @@
 export type Instrument = {
   code: string;
   name: string;
+  research_category?: string | null;
   enabled: boolean;
   start_date: string;
   count: number;

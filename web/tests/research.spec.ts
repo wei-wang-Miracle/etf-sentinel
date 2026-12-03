@@ -194,3 +194,24 @@ test("无行业映射的ETF仍可观察全市场温度与波指", async ({ page 
   await page.getByRole("button", { name: "创新高占比", exact: true }).click();
   await expect(page.getByRole("img", { name: "全市场恐贪分数与创新高占比双轴历史图" })).toBeVisible();
 });
+
+
+test("切换ETF按研究分类分组、组内代码排序且切换保留筛选参数", async ({ page }) => {
+  await page.route("**/api/instruments", route => json(route, [
+    { code: "512500", name: "中盘乙", research_category: "中盘宽基" },
+    { code: "560780", name: "设备", research_category: "半导体材料设备" },
+    { code: "510500", name: "中盘甲", research_category: "中盘宽基" },
+    { code: "512480", name: "半导体", research_category: "半导体" },
+    { code: "510300", name: "大盘", research_category: "大盘宽基" },
+    { code: "999999", name: "未分类标的" },
+  ]));
+  await page.goto(detailUrl + "&start=2026-10-01");
+  const selector = page.getByLabel("当前 ETF", { exact: true });
+  await expect(selector.locator("optgroup")).toHaveCount(5);
+  expect(await selector.locator("optgroup").evaluateAll(nodes => nodes.map(n => n.getAttribute("label")))).toEqual(["大盘宽基", "中盘宽基", "半导体", "半导体材料设备", "未分类"]);
+  await expect(selector.locator('optgroup[label="中盘宽基"] option')).toHaveText(["510500 · 中盘甲", "512500 · 中盘乙"]);
+  await expect(selector).toHaveValue("510500");
+  await selector.selectOption("512500");
+  await expect(page).toHaveURL(/code=512500/);
+  await expect(page).toHaveURL(/start=2026-10-01/);
+});

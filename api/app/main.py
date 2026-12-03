@@ -156,6 +156,7 @@ def instruments():
                 {
                     "code": item.code,
                     "name": item.name,
+                    "research_category": item.research_category,
                     "enabled": item.enabled,
                     "start_date": item.start_date,
                     "count": count,
@@ -440,6 +441,9 @@ def factor_catalog():
     by_strategy = {key: [] for key in STRATEGIES}
     by_factor = {row.factor_id: [] for row in factors}
     for relation in relations:
+        # 历史关联不代表当前代码仍提供该策略或因子。
+        if relation.strategy_id not in by_strategy or relation.factor_id not in by_factor:
+            continue
         by_strategy[relation.strategy_id].append({"factor_id": relation.factor_id, "role": relation.role, "display_order": relation.display_order})
         by_factor[relation.factor_id].append(relation.strategy_id)
     return {

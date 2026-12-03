@@ -11,6 +11,8 @@ import DailySignals from "../components/DailySignals";
 import EtfReview from "../components/EtfReview";
 import ResearchObject, { type ResearchSummary } from "./ResearchObject";
 
+const categoryOrder = ["大盘宽基", "中盘宽基", "小盘宽基", "微盘", "创业板", "科创板", "通信设备", "半导体", "半导体材料设备", "黄金", "未分类"];
+
 const details = [{ value: "overview", label: "行情与背景" }, { value: "operations", label: "真实操作" }, { value: "signals", label: "每日信号" }];
 
 export default function MyEtfs({ theme }: { theme: string }) {
@@ -30,6 +32,17 @@ export default function MyEtfs({ theme }: { theme: string }) {
   const held = new Set(positionsKnown ? holdings.data!.items.filter((row) => row.current_amount > 0).map((row) => row.instrument_code) : []);
   const keyword = query.search.trim().toLowerCase();
   const list = (instruments.data ?? []).filter((row) => (scope === "all" || held.has(row.code)) && `${row.code}${row.name}`.toLowerCase().includes(keyword));
+  const groupedInstruments = new Map<string, Instrument[]>();
+  for (const item of instruments.data ?? []) {
+    const category = item.research_category?.trim() || "未分类";
+    const group = groupedInstruments.get(category) ?? [];
+    group.push(item);
+    groupedInstruments.set(category, group);
+  }
+  const instrumentGroups = [...groupedInstruments.entries()].sort(([a], [b]) => {
+    const rank = (category: string) => categoryOrder.indexOf(category) < 0 ? categoryOrder.length : categoryOrder.indexOf(category);
+    return rank(a) - rank(b) || a.localeCompare(b, "zh-CN");
+  });
   const name = summary.data?.object.name || instruments.data?.find((row) => row.code === code)?.name || code;
   const dates = { ...(query.start ? { start: query.start } : {}), ...(query.end ? { end: query.end } : {}) };
   const listUrl = journeyUrl("etfs", undefined, { scope, search: query.search, ...dates });
@@ -40,7 +53,9 @@ export default function MyEtfs({ theme }: { theme: string }) {
       <div className="object-heading"><AppLink className="back-link" href={listUrl}>我的 ETF</AppLink><span className="muted">/</span><h1>{name}</h1><span className="mono object-code">{code}</span></div>
       <div className="object-actions"><label className="object-selector">切换 ETF<select aria-label="当前 ETF" value={legacyIndex ? "" : code} onChange={(event) => update({ code: event.target.value, object: `etf:${event.target.value}`, legacy_index: "", edit: "" })}>
         {!instruments.data?.some((item) => item.code === code) && <option value={legacyIndex ? "" : code}>{legacyIndex ? "正在定位关联 ETF" : code}</option>}
-        {instruments.data?.map((item) => <option key={item.code} value={item.code}>{item.code} · {item.name}</option>)}
+        {instrumentGroups.map(([category, items]) => <optgroup key={category} label={category}>
+          {[...items].sort((a, b) => a.code.localeCompare(b.code)).map((item) => <option key={item.code} value={item.code}>{item.code} · {item.name}</option>)}
+        </optgroup>)}
       </select></label>{detail === "overview" && <AppLink className="button-link" href={journeyUrl("etfs", code, { auxiliary: "compare", ...dates })}>横向对比</AppLink>}{detail === "signals" && <AppLink className="button-link" href={journeyUrl("strategies", code, dates)}>管理策略</AppLink>}<AppLink className="button-link primary" href={strategyUrl}>回测算法</AppLink></div>
       <div className="evidence-strip"><span>{!positionsKnown ? holdings.loading ? "持仓读取中" : holdings.error ? "持仓状态未取得" : "尚未同步持仓" : held.has(code) ? "当前持仓" : "当前未持仓"}</span><span>行情截至 <span className="mono">{summary.data?.summary.price.as_of ?? "—"}</span></span><span>持仓快照 <span className="mono">{holdings.error ? "未取得" : holdings.data?.as_of ?? "—"}</span></span><span>历史日频 · 非实时</span></div>
     </header>
